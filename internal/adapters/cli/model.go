@@ -4,11 +4,12 @@
 //
 //	┌── m.width ───────────────────────────────────────────────────────┐
 //	│   editor (splitRatio %)          │ output (resto %)              │
-//	│   SetWidth = leftW               │ PaddingLeft(1) + viewport     │
-//	│   SetHeight = effH               │ viewport.Height = effH        │
+//	│   renderCode() dibuja el código  │ PaddingLeft(1) + viewport     │
+//	│   con chroma + cursor bloque     │ viewport.Height = effH        │
 //	│                                  │                               │
 //	└── status bar (1 línea) ──────────────────────────────────────────┘
 //
+// Dual-layer: el textarea maneja el input; renderCode() dibuja el display.
 // El editor siempre tiene el foco; Tab inserta indentación normal.
 // El scroll del output se hace con Alt+↑/↓.
 //
@@ -62,6 +63,11 @@ type Model struct {
 	height int
 	ready  bool
 
+	// Dimensiones del panel del editor para renderCode()
+	editorW            int
+	editorH            int
+	editorScrollOffset int
+
 	running          bool
 	lastOutput       string
 	lastSuccess      bool
@@ -70,16 +76,21 @@ type Model struct {
 
 	debounceSeq    uint64
 	debounceActive bool
+
+	clipStatus string // mensaje temporal al copiar al portapapeles
 }
 
-// newTextarea construye el textarea con borde derecho mínimo (H=1, V=0).
+// newTextarea construye el textarea en modo "input-only":
+// dimensiones grandes para evitar soft-wrap, sin línea de borde visible.
+// NUNCA llamamos ta.View() — el display lo hace renderCode().
 func newTextarea(s Styles) textarea.Model {
 	ta := textarea.New()
 	ta.Prompt = ""
 	ta.Placeholder = "escribe código…"
-	ta.ShowLineNumbers = true
+	ta.ShowLineNumbers = false // el gutter lo dibuja renderCode()
 	ta.CharLimit = 0
 
+	// Sin borde visible — el separador │ lo pinta renderCode() en cada línea
 	ta.FocusedStyle.Base = s.EditorFocusedBorder
 	ta.BlurredStyle.Base = s.EditorBlurredBorder
 	ta.FocusedStyle.CursorLine = s.EditorCursorLine
@@ -89,10 +100,18 @@ func newTextarea(s Styles) textarea.Model {
 	ta.FocusedStyle.EndOfBuffer = s.EditorEndOfBuffer
 	ta.BlurredStyle.EndOfBuffer = s.EditorEndOfBuffer
 
-	// Tab cambia de panel — no debe insertarse como carácter
+	// Dimensiones grandes → sin soft-wrap → ta.Line() = índice físico correcto
+	ta.SetWidth(10000)
+	ta.SetHeight(10000)
+
+	// Tab: lo manejamos en el padre para auto-indentación; el textarea no
+	// debe responder a Enter (lo interceptamos antes para auto-indent).
+	ta.KeyMap.InsertNewline.SetEnabled(false)
 	ta.KeyMap.LineNext = key.NewBinding(key.WithKeys("down"))
 	ta.KeyMap.LinePrevious = key.NewBinding(key.WithKeys("up"))
 	ta.KeyMap.DeleteWordBackward.SetEnabled(false)
+	// Quitar ctrl+d del DeleteCharacterForward: lo usamos para DupLine.
+	ta.KeyMap.DeleteCharacterForward = key.NewBinding(key.WithKeys("delete"))
 
 	ta.Blur()
 	return ta
@@ -104,7 +123,13 @@ func NewModel(session *domain.Session, exec ports.Executor) Model {
 	k := DefaultKeyMap()
 
 	ta := newTextarea(s)
+	// Focus antes de cualquier key: textarea en Blur ignora Update(KeyMsg).
+	ta.Focus()
 	ta.SetValue(session.Code)
+	// SetValue deja el cursor al final del texto; lo movemos al inicio.
+	for ta.Line() > 0 {
+		ta, _ = ta.Update(tea.KeyMsg{Type: tea.KeyUp})
+	}
 
 	vp := viewport.New(40, 20)
 	vp.SetContent(s.OutputHint.Render(" Ctrl+R para ejecutar"))
@@ -144,6 +169,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		m.ready = true
 		m.recalcSizes()
+		// Recalcular offset ahora que editorH está definido.
+		m.editorScrollOffset = computeScrollOffset(m.editor.Line(), m.editorScrollOffset, m.editorH)
 		var ec, vc tea.Cmd
 		m.editor, ec = m.editor.Update(msg)
 		m.output, vc = m.output.Update(msg)
@@ -159,6 +186,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.lastOutput = "(sin output)"
 			}
 			m.session.RecordExecution(m.editor.Value(), *msg.result)
+
+			// Si hay error, desplazar el editor hasta la línea problemática.
+			if !m.lastSuccess {
+				if errLine := parseErrorLine(m.lastOutput, m.session.Language); errLine >= 0 {
+					m.editorScrollOffset = computeScrollOffset(errLine, m.editorScrollOffset, m.editorH)
+				}
+			}
 		}
 		m.output.SetContent(m.formatOutput())
 		m.output.GotoBottom()
@@ -169,6 +203,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.lastSuccess = false
 		m.lastOutput = msg.err.Error()
 		m.output.SetContent(m.formatOutput())
+		return m, nil
+
+	case clearClipMsg:
+		m.clipStatus = ""
 		return m, nil
 
 	case debounceMsg:
@@ -196,6 +234,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, m.keys.Quit):
 			return m, tea.Quit
 
+		case key.Matches(msg, m.keys.CopyOutput):
+			if m.lastOutput != "" {
+				if err := copyToClipboard(m.lastOutput); err != nil {
+					m.clipStatus = "✗ " + err.Error()
+				} else {
+					m.clipStatus = "✓ copiado"
+				}
+				cmds = append(cmds, tea.Tick(2*time.Second, func(_ time.Time) tea.Msg {
+					return clearClipMsg{}
+				}))
+			}
+			return m, tea.Batch(cmds...)
+
 		case key.Matches(msg, m.keys.Run):
 			if !m.running {
 				code := m.editor.Value()
@@ -221,6 +272,56 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case key.Matches(msg, m.keys.ScrollDn):
 			m.output.LineDown(3)
 			return m, nil
+
+		// ── Shift+Tab: dedent ─────────────────────────────────────────────
+		case key.Matches(msg, m.keys.ShiftTab):
+			handleShiftTab(&m.editor, m.session.Language)
+			m.editorScrollOffset = computeScrollOffset(m.editor.Line(), m.editorScrollOffset, m.editorH)
+			return m, nil
+
+		// ── Ctrl+/ : toggle comment ───────────────────────────────────────
+		case key.Matches(msg, m.keys.CommentLine):
+			handleToggleComment(&m.editor, m.session.Language)
+			m.editorScrollOffset = computeScrollOffset(m.editor.Line(), m.editorScrollOffset, m.editorH)
+			return m, nil
+
+		// ── Ctrl+D : duplicar línea ───────────────────────────────────────
+		case key.Matches(msg, m.keys.DupLine):
+			handleDuplicateLine(&m.editor)
+			m.editorScrollOffset = computeScrollOffset(m.editor.Line(), m.editorScrollOffset, m.editorH)
+			return m, nil
+
+		// ── Ctrl+↑/↓ : mover línea ────────────────────────────────────────
+		case key.Matches(msg, m.keys.MoveLineUp):
+			handleMoveLine(&m.editor, true)
+			m.editorScrollOffset = computeScrollOffset(m.editor.Line(), m.editorScrollOffset, m.editorH)
+			return m, nil
+
+		case key.Matches(msg, m.keys.MoveLineDn):
+			handleMoveLine(&m.editor, false)
+			m.editorScrollOffset = computeScrollOffset(m.editor.Line(), m.editorScrollOffset, m.editorH)
+			return m, nil
+
+		// ── Enter: auto-indentación por lenguaje ──────────────────────────
+		// Interceptamos antes del textarea para poder insertar la sangría
+		// correcta. InsertNewline está deshabilitado en el textarea.
+		case msg.Type == tea.KeyEnter:
+			handleEnter(&m.editor, m.session.Language)
+			m.editorScrollOffset = computeScrollOffset(m.editor.Line(), m.editorScrollOffset, m.editorH)
+			return m, nil
+
+		// ── Runes: auto-cierre de pares {}()[]""`  ───────────────────────
+		// Si el rune es un par de apertura, insertamos apertura+cierre y
+		// dejamos el cursor entre ambos. Si no, dejamos que el textarea lo
+		// maneje de forma normal (no hacemos early return).
+		case msg.Type == tea.KeyRunes:
+			if len(msg.String()) > 0 {
+				r := []rune(msg.String())[0]
+				if handleAutoClose(&m.editor, r) {
+					m.editorScrollOffset = computeScrollOffset(m.editor.Line(), m.editorScrollOffset, m.editorH)
+					return m, nil
+				}
+			}
 		}
 	}
 
@@ -232,6 +333,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	m.editor, ec = m.editor.Update(msg)
 	m.output, vc = m.output.Update(msg)
 	cmds = append(cmds, ec, vc)
+
+	// Actualizar scroll offset para mantener el cursor visible
+	m.editorScrollOffset = computeScrollOffset(m.editor.Line(), m.editorScrollOffset, m.editorH)
 
 	// Armar debounce solo cuando el código cambia realmente
 	if newCode := m.editor.Value(); newCode != prevCode && !m.running {
@@ -254,10 +358,21 @@ func (m Model) View() string {
 		return "\n  xs…\n"
 	}
 
-	// Split horizontal — el │ derecho del editor es el separador
+	// Editor: renderizado manual con chroma + cursor bloque
+	editorView := renderCode(
+		m.editor.Value(),
+		m.editor.Line(),
+		m.editor.LineInfo().CharOffset,
+		m.session.Language,
+		m.editorW, m.editorH,
+		m.editorScrollOffset,
+		m.styles,
+	)
+
+	// Split horizontal — el │ derecho del editor es el separador de paneles
 	panels := lipgloss.JoinHorizontal(
 		lipgloss.Top,
-		m.editor.View(),
+		editorView,
 		m.renderOutput(),
 	)
 
@@ -284,16 +399,23 @@ func (m Model) renderStatusBar() string {
 	s := m.styles
 	sep := s.StatusSep.Render()
 
-	// ── Izquierda: identidad ─────────────────────────────────────────────────
+	// ── Izquierda: identidad + posición del cursor ───────────────────────────
+	cursorPos := fmt.Sprintf("%d:%d",
+		m.editor.Line()+1,
+		m.editor.LineInfo().CharOffset+1,
+	)
 	left := strings.Join([]string{
 		s.StatusBrand.Render("xs"),
 		s.StatusLang.Render(m.session.Language.DisplayName()),
 		s.StatusRuntime.Render(m.executor.RuntimeName()),
+		s.StatusCursor.Render(cursorPos),
 	}, sep)
 
 	// ── Centro: estado ───────────────────────────────────────────────────────
 	var center string
 	switch {
+	case m.clipStatus != "":
+		center = s.StatusOk.Render(m.clipStatus)
 	case m.running:
 		center = s.StatusRunning.Render(m.spin.View() + " ejecutando")
 	case m.debounceActive:
@@ -314,6 +436,7 @@ func (m Model) renderStatusBar() string {
 	}
 	right := strings.Join([]string{
 		hint("^R", "run"),
+		hint("^Y", "copy"),
 		hint("alt+↑↓", "scroll"),
 		hint("^L", "clear"),
 		hint("^C", "quit"),
@@ -345,16 +468,25 @@ func (m Model) renderStatusBar() string {
 // ─────────────────────────── Logic helpers ────────────────────────────────────
 
 func (m Model) formatOutput() string {
-	if m.lastOutput == "" {
-		return m.styles.OutputHint.Render(" (sin output)\n")
-	}
-	style := m.styles.OutputSuccess
-	if !m.lastSuccess {
-		style = m.styles.OutputError
-	}
 	var sb strings.Builder
-	for _, line := range strings.Split(strings.TrimRight(m.lastOutput, "\n"), "\n") {
-		sb.WriteString(style.Render(" "+line) + "\n")
+	s := m.styles
+
+	if m.lastOutput == "" {
+		sb.WriteString(s.OutputHint.Render("(sin output)") + "\n")
+		return sb.String()
+	}
+
+	style := s.OutputSuccess
+	if !m.lastSuccess {
+		style = s.OutputError
+	}
+
+	lines := strings.Split(strings.TrimRight(m.lastOutput, "\n"), "\n")
+	maxD := len(fmt.Sprintf("%d", len(lines)))
+	for i, line := range lines {
+		num := fmt.Sprintf("%*d", maxD, i+1)
+		gutter := s.OutputGutter.Render(num + " │ ")
+		sb.WriteString(gutter + style.Render(line) + "\n")
 	}
 	return sb.String()
 }
@@ -379,9 +511,9 @@ func (m Model) runCode() tea.Cmd {
 // Anchura efectiva  = m.width  - 2*padH
 // Altura efectiva   = m.height - statusBarH - 2*padV
 //
-//   - El borde del textarea tiene H=1, V=0:
-//       SetWidth(n)  → ancho total real = n  (el frame de 1 ya está incluido).
-//       SetHeight(h) → líneas de contenido   (sin overhead vertical).
+//   - editorW = leftW  (el renderCode() lo usa para contentW y gutter)
+//   - editorH = effH   (número de líneas visibles en el panel del editor)
+//   - El textarea se mantiene en 10000x10000 para evitar soft-wrap.
 //   - El output usa PaddingLeft(1): viewport.Width = rightW - 1.
 func (m *Model) recalcSizes() {
 	effW := m.width - 2*padH
@@ -396,8 +528,12 @@ func (m *Model) recalcSizes() {
 	leftW := effW * splitRatio / 100
 	rightW := effW - leftW
 
-	m.editor.SetWidth(leftW)
-	m.editor.SetHeight(effH)
+	// Guardar dimensiones para renderCode()
+	m.editorW = leftW
+	m.editorH = effH
+
+	// El textarea NO se redimensiona (permanece 10000x10000 para evitar wrap).
+	// Solo necesitamos notificarle el WindowSizeMsg en Update().
 
 	if rightW > 2 {
 		m.output.Width = rightW - 1 // -1 por PaddingLeft(1)

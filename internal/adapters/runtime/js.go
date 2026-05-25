@@ -21,7 +21,8 @@ func NewJSExecutor() *JSExecutor {
 	}
 }
 
-// Execute escribe el código en un .js temporal y lo ejecuta con bun/node.
+// Execute escribe el código en un archivo temporal y lo ejecuta con bun/node.
+// bun soporta TypeScript nativo → usa .ts; node solo JS → usa .js.
 func (e *JSExecutor) Execute(ctx context.Context, code string) (*domain.ExecutionResult, error) {
 	if e.binary == "" {
 		return &domain.ExecutionResult{
@@ -29,7 +30,12 @@ func (e *JSExecutor) Execute(ctx context.Context, code string) (*domain.Executio
 		}, nil
 	}
 
-	result := execWithTempFile(ctx, code, ".js", func(filePath string) *exec.Cmd {
+	ext := ".js"
+	if e.binary == "bun" {
+		ext = ".ts"
+	}
+
+	result := execWithTempFile(ctx, code, ext, func(filePath string) *exec.Cmd {
 		return exec.CommandContext(ctx, e.binary, filePath)
 	})
 	return result, nil

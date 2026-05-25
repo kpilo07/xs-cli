@@ -13,9 +13,13 @@ type execErrMsg struct {
 	err error
 }
 
-// debounceMsg se envía 5 s después de cada keystroke que modifica el código.
+// debounceMsg se envía 1 s después de cada keystroke que modifica el código.
 // Si seq coincide con m.debounceSeq en ese momento, significa que no hubo
 // más cambios y se dispara la ejecución automática.
 type debounceMsg struct {
 	seq uint64
 }
+
+// clearClipMsg se envía 2 s después de copiar al portapapeles para borrar
+// el mensaje de confirmación del status bar.
+type clearClipMsg struct{}

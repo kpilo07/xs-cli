@@ -147,7 +147,7 @@ func (s *Session) RecordExecution(code string, result ExecutionResult) {
 func DefaultCode(lang Language) string {
 	switch lang {
 	case LangJavaScript:
-		return `// xs playground — JavaScript/TypeScript
+		return `// xs playground — TypeScript (bun) / JavaScript (node)
 console.log("Hola desde xs 🚀");
 
 const suma = (a: number, b: number): number => a + b;

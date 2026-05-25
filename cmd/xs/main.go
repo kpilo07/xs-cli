@@ -24,9 +24,9 @@ const version = "0.1.0"
 
 func main() {
 	// ── Flags ──────────────────────────────────────────────────────────────
-	flagPy   := flag.Bool("py", false, "Arranca el playground en modo Python")
-	flagGo   := flag.Bool("go", false, "Arranca el playground en modo Go")
-	flagVer  := flag.Bool("version", false, "Muestra la versión de xs")
+	flagPy  := flag.Bool("py", false, "Arranca el playground en modo Python")
+	flagGo  := flag.Bool("go", false, "Arranca el playground en modo Go")
+	flagVer := flag.Bool("version", false, "Muestra la versión de xs")
 	flag.Usage = usage
 	flag.Parse()
 
@@ -36,7 +36,7 @@ func main() {
 	}
 
 	// ── Determinar lenguaje ─────────────────────────────────────────────────
-	lang := domain.LangJavaScript // por defecto
+	lang := domain.LangJavaScript
 	switch {
 	case *flagPy:
 		lang = domain.LangPython
@@ -44,36 +44,27 @@ func main() {
 		lang = domain.LangGo
 	}
 
-	// ── Wiring: construir ejecutores y seleccionar el adecuado ──────────────
+	// ── Obtener ejecutor ────────────────────────────────────────────────────
+	// registry.Get solo falla si el lenguaje no está registrado (error de código,
+	// no de usuario). La ausencia del binario se gestiona en la WelcomeScreen.
 	registry := runtime.DefaultRegistry()
-
-	exec, err := registry.Get(lang)
+	executor, err := registry.Get(lang)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "❌ %s\n\n", err)
-		fmt.Fprintf(os.Stderr, "Asegúrate de tener instalado el runtime correspondiente:\n")
-		switch lang {
-		case domain.LangJavaScript:
-			fmt.Fprintf(os.Stderr, "  • bun  → https://bun.sh\n")
-			fmt.Fprintf(os.Stderr, "  • node → https://nodejs.org\n")
-		case domain.LangPython:
-			fmt.Fprintf(os.Stderr, "  • python3 / python\n")
-		case domain.LangGo:
-			fmt.Fprintf(os.Stderr, "  • go → https://go.dev\n")
-		}
+		fmt.Fprintf(os.Stderr, "❌ %s\n", err)
 		os.Exit(1)
 	}
 
-	// ── Crear sesión de dominio ─────────────────────────────────────────────
+	// ── Sesión de dominio ───────────────────────────────────────────────────
 	session := domain.NewSession(lang, domain.DefaultCode(lang))
-	session.Runtime = exec.RuntimeName()
+	session.Runtime = executor.RuntimeName()
 
-	// ── Construir modelo de Bubble Tea y arrancar el programa ───────────────
-	model := cli.NewModel(session, exec)
+	// ── Arrancar TUI con la pantalla de bienvenida ──────────────────────────
+	welcome := cli.NewWelcomeModel(session, executor)
 
 	p := tea.NewProgram(
-		model,
-		tea.WithAltScreen(),       // pantalla alternativa (no contamina el scroll)
-		tea.WithMouseCellMotion(), // soporte de ratón para el viewport
+		welcome,
+		tea.WithAltScreen(),
+		tea.WithMouseCellMotion(), // necesario para el clic en la bienvenida
 	)
 
 	if _, err := p.Run(); err != nil {
@@ -97,10 +88,15 @@ Flags:
 
 Sin flags: modo JavaScript/TypeScript (bun → node)
 
-Atajos de teclado en la TUI:
-  Ctrl+R     Ejecutar el código
-  Tab        Alternar entre editor y panel de output
-  Ctrl+L     Limpiar el panel de output
-  Ctrl+C     Salir
+Atajos de teclado:
+  Ctrl+R       Ejecutar el código
+  Ctrl+Y       Copiar output al portapapeles
+  Ctrl+D       Duplicar línea
+  Ctrl+/       Toggle comment
+  Shift+Tab    Dedent
+  Ctrl+↑/↓     Mover línea arriba/abajo
+  Alt+↑/↓      Scroll del output
+  Ctrl+L       Limpiar output
+  Ctrl+C       Salir
 `, version)
 }
